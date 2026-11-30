@@ -214,7 +214,9 @@ def buscar_elenco_api(team_id: Optional[int], token: str) -> List[str]:
         return []
 
 
-def extrair_18_metricas_gerais(df_unificado: pd.DataFrame, nome_time: str) -> tuple[List[List[int]], List[str]]:
+def extrair_18_metricas_gerais(
+    df_unificado: pd.DataFrame, nome_time: str
+) -> tuple[List[List[int]], List[str], str]:
     fallback_stats = [
         [2, 1, 2, 1, 2], [1, 1, 1, 2, 1], [15, 13, 16, 12, 14], [7, 6, 8, 5, 7],
         [11, 12, 10, 13, 11], [6, 5, 7, 4, 6], [4, 5, 3, 6, 4], [6, 5, 7, 5, 6],
@@ -225,19 +227,19 @@ def extrair_18_metricas_gerais(df_unificado: pd.DataFrame, nome_time: str) -> tu
     fallback_form = ["V", "E", "V", "D", "V"]
 
     if df_unificado is None or df_unificado.empty:
-        return fallback_stats, fallback_form
+        return fallback_stats, fallback_form, "Estimativa Base"
 
     df_unificado = normalizar_coluna_data(df_unificado, "_dt")
     alvo = normalizar(nome_time)
     if not alvo:
-        return fallback_stats, fallback_form
+        return fallback_stats, fallback_form, "Estimativa Base"
 
     mask = df_unificado["HomeTeam"].apply(lambda x: alvo in normalizar(x) or normalizar(x) in alvo) | \
            df_unificado["AwayTeam"].apply(lambda x: alvo in normalizar(x) or normalizar(x) in alvo)
 
     jogos = df_unificado[mask].sort_values(by="_dt", ascending=True, na_position="first").tail(5)
     if len(jogos) < 5:
-        return fallback_stats, fallback_form
+        return fallback_stats, fallback_form, "Estimativa Base"
 
     metricas = [[] for _ in range(18)]
     forma = []
@@ -278,7 +280,7 @@ def extrair_18_metricas_gerais(df_unificado: pd.DataFrame, nome_time: str) -> tu
         metricas[16].append(495 + (fin * 6))
         metricas[17].append(max(1, sot_sof - gs))
 
-    return metricas, forma
+    return metricas, forma, "API + CSV (Histórico)"
 
 
 def buscar_jogos_api(token: str) -> List[dict]:
@@ -440,8 +442,8 @@ def main():
         matchday = m.get("matchday")
         league_title = f"{league_key.upper()} • RODADA {matchday}" if matchday else f"{league_key.upper()} • FASE DE LIGA"
 
-        home_stats, home_form = extrair_18_metricas_gerais(df_unificado, home_name)
-        away_stats, away_form = extrair_18_metricas_gerais(df_unificado, away_name)
+        home_stats, home_form, home_stats_src = extrair_18_metricas_gerais(df_unificado, home_name)
+        away_stats, away_form, away_stats_src = extrair_18_metricas_gerais(df_unificado, away_name)
 
         elenco_home_api = buscar_elenco_api(home_id, fd_token) if client else []
         elenco_away_api = buscar_elenco_api(away_id, fd_token) if client else []
@@ -492,11 +494,29 @@ def main():
             home_players = []
             away_players = []
 
+        if "API + CSV" in home_stats_src and "API + CSV" in away_stats_src:
+            stats_source_label = "API + CSV (Histórico)"
+        elif "API + CSV" in home_stats_src or "API + CSV" in away_stats_src:
+            stats_source_label = "Parcial API/CSV + Estimativa"
+        else:
+            stats_source_label = "Estimativa Base"
+
+        if comp_ia:
+            if elenco_home_api or elenco_away_api:
+                scouting_source_label = "Elenco API + Métricas IA (Gemini 2.5 Flash)"
+            else:
+                scouting_source_label = "Estimativa IA (Gemini 2.5 Flash)"
+        else:
+            scouting_source_label = "Sem Dados IA"
+
         matches_data_final.append(
             {
                 "id": f"match-{m.get('id')}",
                 "leagueKey": league_key,
                 "matchDate": match_date_str,
+                "statsSource": stats_source_label,
+                "scoutingSource": scouting_source_label,
+                "refereeSource": "API Oficial" if arbitro_api else "Estimativa IA",
                 "tabLabel": f"{home_name} x {away_name}",
                 "subLabel": sub_label,
                 "league": league_title,
