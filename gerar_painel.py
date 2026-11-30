@@ -32,6 +32,8 @@ COMPETICOES_API = [
 DIAS_SEMANA_PT = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
 DIAS_SEMANA_FULL = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo"]
 
+CACHE_ELENCOS: Dict[int, List[str]] = {}
+
 
 class JogadorScouting(BaseModel):
     name: str
@@ -178,6 +180,40 @@ def buscar_resultados_recentes_api(token: str) -> pd.DataFrame:
     return normalizar_coluna_data(df_res, "_dt")
 
 
+def buscar_elenco_api(team_id: Optional[int], token: str) -> List[str]:
+    """Busca o elenco atual (squad) do clube via football-data.org com cache por team_id."""
+    if not team_id:
+        return []
+    if team_id in CACHE_ELENCOS:
+        return CACHE_ELENCOS[team_id]
+
+    headers = {"X-Auth-Token": token}
+    url = f"https://api.football-data.org/v4/teams/{team_id}"
+    try:
+        resp = requests.get(url, headers=headers, timeout=20)
+        if resp.status_code == 429:
+            print(f"   [Aviso] Rate limit (429) ao buscar elenco do time {team_id}. Aguardando 15s...")
+            time.sleep(15)
+            return []
+        if resp.status_code != 200:
+            time.sleep(PAUSA_API_SEGUNDOS)
+            return []
+
+        squad = resp.json().get("squad", [])
+        nomes = [
+            f"{p.get('name', '').strip()} ({p.get('position') or 'Atleta'})"
+            for p in squad
+            if p.get("name", "").strip()
+        ]
+        CACHE_ELENCOS[team_id] = nomes
+        time.sleep(PAUSA_API_SEGUNDOS)
+        return nomes
+    except Exception as e:
+        print(f"   [Aviso] Falha ao buscar elenco do time {team_id}: {e}")
+        time.sleep(PAUSA_API_SEGUNDOS)
+        return []
+
+
 def extrair_18_metricas_gerais(df_unificado: pd.DataFrame, nome_time: str) -> tuple[List[List[int]], List[str]]:
     fallback_stats = [
         [2, 1, 2, 1, 2], [1, 1, 1, 2, 1], [15, 13, 16, 12, 14], [7, 6, 8, 5, 7],
@@ -292,25 +328,43 @@ def enriquecer_confronto_gemini(
     league_key: str,
     round_date: str,
     arbitro_api: Optional[str],
+    elenco_home_api: List[str],
+    elenco_away_api: List[str],
 ) -> Optional[DadosComplementaresConfronto]:
+    ref_home = (
+        f"Elenco oficial retornado pela API para {home_name}: {', '.join(elenco_home_api[:40])}"
+        if elenco_home_api
+        else f"Busque apenas jogadores reais do elenco atual (temporada 2026/27) de {home_name}."
+    )
+    ref_away = (
+        f"Elenco oficial retornado pela API para {away_name}: {', '.join(elenco_away_api[:40])}"
+        if elenco_away_api
+        else f"Busque apenas jogadores reais do elenco atual (temporada 2026/27) de {away_name}."
+    )
+
     prompt = f"""
     Você é um analista de dados e scouting de futebol europeu (temporada 2026/27).
-    Preencha os dados de pré-jogo, arbitragem escalada e elenco real com nomes próprios de jogadores para:
+    Data de referência do confronto: {round_date}.
+
+    Preencha os dados para:
     - Mandante: {home_name}
     - Visitante: {away_name}
     - Competição e Rodada: {league_key}
-    - Data/Hora: {round_date}
-    - Árbitro informado na API (se houver): {arbitro_api or "Não retornado pela API — identifique o árbitro designado para esta partida/rodada se já escalado"}
+    - Árbitro informado na API (se houver): {arbitro_api or "Não retornado pela API — identifique o árbitro escalado para esta partida/rodada se já divulgado"}
+
+    BASE DE ELENCO ATUAL (PRIORIDADE MÁXIMA):
+    - {ref_home}
+    - {ref_away}
 
     REGRAS OBRIGATÓRIAS:
-    1. NOMES REAIS DOS JOGADORES (`home_players` e `away_players`):
-       - Use EXCLUSIVAMENTE nomes reais de jogadores do elenco atual (2026/27) de {home_name} e de {away_name}.
-       - PROIBIDO usar rótulos genéricos como "Goleiro Titular", "Centroavante", "Lateral Direito", "Zagueiro Central", "Ponta" ou siglas de time como prefixo.
+    1. NOMES REAIS E ATUAIS (`home_players` e `away_players`):
+       - Use EXCLUSIVAMENTE nomes reais de jogadores do elenco atual (2026/27) de {home_name} e {away_name}, priorizando os atletas listados na base acima quando disponíveis.
+       - PROIBIDO usar jogadores transferidos/antigos de temporadas passadas ou rótulos genéricos como "Goleiro Titular", "Centroavante" ou siglas de time como prefixo.
        - Liste 14 jogadores reais de {home_name} (11 Titulares + 3 Reservas) e 14 jogadores reais de {away_name} (11 Titulares + 3 Reservas).
     2. MÉTRICAS DOS ÚLTIMOS 5 JOGOS GERAIS DO JOGADOR (todas as competições):
        - Cada array (`fin`, `sot`, `tac`, `fc`, `fs`) deve conter 5 números inteiros representando os últimos 5 jogos gerais disputados pelo jogador.
     3. ARBITRAGEM E ESTÁDIO:
-       - Se houver árbitro designado, informe o nome dele em `referee_name` e as médias reais/estimadas da temporada em `referee_yellow`, `referee_red` e `referee_pen`.
+       - Informe o árbitro escalado em `referee_name` e as médias da temporada em `referee_yellow`, `referee_red` e `referee_pen`.
        - `stadium` e `city`: Nome oficial do estádio e cidade/país em português.
        - `home_bg`, `home_color`, `away_bg`, `away_color`: Cores hex oficiais dos uniformes com alto contraste para texto.
     """
@@ -322,7 +376,7 @@ def enriquecer_confronto_gemini(
                 config={
                     "response_mime_type": "application/json",
                     "response_schema": DadosComplementaresConfronto,
-                    "temperature": 0.2,
+                    "temperature": 0.1,
                 },
             )
             dados = DadosComplementaresConfronto.model_validate_json(resp.text)
@@ -369,6 +423,8 @@ def main():
     for idx, m in enumerate(jogos_api, start=1):
         home_info = m.get("homeTeam", {})
         away_info = m.get("awayTeam", {})
+        home_id = home_info.get("id")
+        away_id = away_info.get("id")
         home_name = home_info.get("shortName") or home_info.get("name", "Mandante")
         away_name = away_info.get("shortName") or away_info.get("name", "Visitante")
         league_key = m["_leagueKey"]
@@ -387,6 +443,9 @@ def main():
         home_stats, home_form = extrair_18_metricas_gerais(df_unificado, home_name)
         away_stats, away_form = extrair_18_metricas_gerais(df_unificado, away_name)
 
+        elenco_home_api = buscar_elenco_api(home_id, fd_token) if client else []
+        elenco_away_api = buscar_elenco_api(away_id, fd_token) if client else []
+
         refs = m.get("referees", [])
         arbitro_api = refs[0].get("name") if refs else None
 
@@ -394,7 +453,14 @@ def main():
         comp_ia = None
         if client:
             comp_ia = enriquecer_confronto_gemini(
-                client, home_name, away_name, league_title, round_date, arbitro_api
+                client,
+                home_name,
+                away_name,
+                league_title,
+                round_date,
+                arbitro_api,
+                elenco_home_api,
+                elenco_away_api,
             )
 
         if comp_ia:
