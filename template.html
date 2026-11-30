@@ -340,6 +340,12 @@
       letter-spacing: -0.01em;
     }
 
+    .team-hist-sub {
+      font-size: 0.71rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
     .form-strip {
       display: inline-flex;
       gap: 4px;
@@ -776,6 +782,13 @@
       return "badge-api";
     }
 
+    function formatHistLabel(count) {
+      const n = Number(count || 0);
+      if (n >= 5) return "Base real: 5/5 jogos";
+      if (n > 0) return `Base parcial: ${n}/5 jogos (estimativa)`;
+      return "Estimativa base (0/5 jogos na base)";
+    }
+
     function getFilteredMatches() {
       return MATCHES_DATA.filter((m) => {
         const okDate = selectedDate === "ALL" || m.matchDate === selectedDate;
@@ -1005,6 +1018,7 @@
                 <div class="form-strip">
                   ${(m.home.form || []).map((f) => `<span class="form-dot form-${f}">${f}</span>`).join("")}
                 </div>
+                <div class="team-hist-sub">${formatHistLabel(m.homeHistCount)}</div>
               </div>
             </div>
 
@@ -1017,6 +1031,7 @@
                 <div class="form-strip">
                   ${(m.away.form || []).map((f) => `<span class="form-dot form-${f}">${f}</span>`).join("")}
                 </div>
+                <div class="team-hist-sub">${formatHistLabel(m.awayHistCount)}</div>
               </div>
             </div>
           </div>
