@@ -98,6 +98,44 @@ def valor_seguro_int(registro, chave: str, padrao: int) -> int:
         return padrao
 
 
+def normalizar_metricas_jogador(valores: Optional[List[int]]) -> List[int]:
+    """Garante exatamente 5 inteiros não-negativos para cada métrica individual."""
+    limpos = []
+    for v in (valores or []):
+        try:
+            limpos.append(max(0, int(round(float(v)))))
+        except (ValueError, TypeError):
+            continue
+    if not limpos:
+        return [0, 0, 0, 0, 0]
+    while len(limpos) < 5:
+        limpos.append(limpos[-1])
+    return limpos[:5]
+
+
+def sanitizar_jogadores(jogadores: List[JogadorScouting]) -> List[dict]:
+    """Remove duplicados/vazios e padroniza arrays de 5 jogos para cada atleta."""
+    vistos = set()
+    resultado = []
+    for p in jogadores or []:
+        nome = (p.name or "").strip()
+        chave = normalizar(nome)
+        if not chave or chave in vistos:
+            continue
+        vistos.add(chave)
+        resultado.append({
+            "name": nome,
+            "pos": (p.pos or "MEI").strip().upper(),
+            "role": (p.role or "Reserva").strip(),
+            "fin": normalizar_metricas_jogador(p.fin),
+            "sot": normalizar_metricas_jogador(p.sot),
+            "tac": normalizar_metricas_jogador(p.tac),
+            "fc": normalizar_metricas_jogador(p.fc),
+            "fs": normalizar_metricas_jogador(p.fs),
+        })
+    return resultado
+
+
 def carregar_base_unificada_csvs() -> pd.DataFrame:
     frames = []
     for comp in COMPETICOES_API:
@@ -214,9 +252,23 @@ def buscar_elenco_api(team_id: Optional[int], token: str) -> List[str]:
         return []
 
 
+def _time_combina(alvo: str, candidato: str, exato_apenas: bool = False) -> bool:
+    cand = normalizar(candidato)
+    if not alvo or not cand:
+        return False
+    if cand == alvo:
+        return True
+    if exato_apenas:
+        return False
+    # Evita colisões curtas como "inter" casando com "internacional"
+    if len(alvo) >= 5 and len(cand) >= 5:
+        return (alvo in cand) or (cand in alvo)
+    return False
+
+
 def extrair_18_metricas_gerais(
     df_unificado: pd.DataFrame, nome_time: str
-) -> tuple[List[List[int]], List[str], str]:
+) -> tuple[List[List[int]], List[str], str, int]:
     fallback_stats = [
         [2, 1, 2, 1, 2], [1, 1, 1, 2, 1], [15, 13, 16, 12, 14], [7, 6, 8, 5, 7],
         [11, 12, 10, 13, 11], [6, 5, 7, 4, 6], [4, 5, 3, 6, 4], [6, 5, 7, 5, 6],
@@ -227,26 +279,36 @@ def extrair_18_metricas_gerais(
     fallback_form = ["V", "E", "V", "D", "V"]
 
     if df_unificado is None or df_unificado.empty:
-        return fallback_stats, fallback_form, "Estimativa Base"
+        return fallback_stats, fallback_form, "Estimativa Base", 0
 
     df_unificado = normalizar_coluna_data(df_unificado, "_dt")
     alvo = normalizar(nome_time)
     if not alvo:
-        return fallback_stats, fallback_form, "Estimativa Base"
+        return fallback_stats, fallback_form, "Estimativa Base", 0
 
-    mask = df_unificado["HomeTeam"].apply(lambda x: alvo in normalizar(x) or normalizar(x) in alvo) | \
-           df_unificado["AwayTeam"].apply(lambda x: alvo in normalizar(x) or normalizar(x) in alvo)
+    mask_exato = (
+        df_unificado["HomeTeam"].apply(lambda x: _time_combina(alvo, x, exato_apenas=True))
+        | df_unificado["AwayTeam"].apply(lambda x: _time_combina(alvo, x, exato_apenas=True))
+    )
+    jogos = df_unificado[mask_exato].sort_values(by="_dt", ascending=True, na_position="first").tail(5)
 
-    jogos = df_unificado[mask].sort_values(by="_dt", ascending=True, na_position="first").tail(5)
     if len(jogos) < 5:
-        return fallback_stats, fallback_form, "Estimativa Base"
+        mask_flex = (
+            df_unificado["HomeTeam"].apply(lambda x: _time_combina(alvo, x, exato_apenas=False))
+            | df_unificado["AwayTeam"].apply(lambda x: _time_combina(alvo, x, exato_apenas=False))
+        )
+        jogos = df_unificado[mask_flex].sort_values(by="_dt", ascending=True, na_position="first").tail(5)
+
+    qtd_jogos = len(jogos)
+    if qtd_jogos < 5:
+        return fallback_stats, fallback_form, "Estimativa Base", qtd_jogos
 
     metricas = [[] for _ in range(18)]
     forma = []
 
     for _, r in jogos.iterrows():
         h_norm = normalizar(r["HomeTeam"])
-        mandante = (alvo in h_norm) or (h_norm in alvo)
+        mandante = (alvo == h_norm) or (alvo in h_norm and len(alvo) >= 5) or (h_norm in alvo and len(h_norm) >= 5)
 
         gm = valor_seguro_int(r, "FTHG" if mandante else "FTAG", 1)
         gs = valor_seguro_int(r, "FTAG" if mandante else "FTHG", 1)
@@ -280,7 +342,7 @@ def extrair_18_metricas_gerais(
         metricas[16].append(495 + (fin * 6))
         metricas[17].append(max(1, sot_sof - gs))
 
-    return metricas, forma, "API + CSV (Histórico)"
+    return metricas, forma, "API + CSV (Histórico)", 5
 
 
 def buscar_jogos_api(token: str) -> List[dict]:
@@ -336,23 +398,23 @@ def enriquecer_confronto_gemini(
     ref_home = (
         f"Elenco oficial retornado pela API para {home_name}: {', '.join(elenco_home_api[:40])}"
         if elenco_home_api
-        else f"Busque apenas jogadores reais do elenco atual (temporada 2026/27) de {home_name}."
+        else f"Busque apenas jogadores reais do elenco atual da temporada vigente de {home_name}."
     )
     ref_away = (
         f"Elenco oficial retornado pela API para {away_name}: {', '.join(elenco_away_api[:40])}"
         if elenco_away_api
-        else f"Busque apenas jogadores reais do elenco atual (temporada 2026/27) de {away_name}."
+        else f"Busque apenas jogadores reais do elenco atual da temporada vigente de {away_name}."
     )
 
     prompt = f"""
-    Você é um analista de dados e scouting de futebol europeu (temporada 2026/27).
+    Você é um analista de dados e scouting de futebol europeu.
     Data de referência do confronto: {round_date}.
 
     Preencha os dados para:
     - Mandante: {home_name}
     - Visitante: {away_name}
     - Competição e Rodada: {league_key}
-    - Árbitro informado na API (se houver): {arbitro_api or "Não retornado pela API — identifique o árbitro escalado para esta partida/rodada se já divulgado"}
+    - Árbitro informado na API (se houver): {arbitro_api or "Não informado pela API — preencha 'A CONFIRMAR' caso não haja confirmação oficial"}
 
     BASE DE ELENCO ATUAL (PRIORIDADE MÁXIMA):
     - {ref_home}
@@ -360,13 +422,13 @@ def enriquecer_confronto_gemini(
 
     REGRAS OBRIGATÓRIAS:
     1. NOMES REAIS E ATUAIS (`home_players` e `away_players`):
-       - Use EXCLUSIVAMENTE nomes reais de jogadores do elenco atual (2026/27) de {home_name} e {away_name}, priorizando os atletas listados na base acima quando disponíveis.
-       - PROIBIDO usar jogadores transferidos/antigos de temporadas passadas ou rótulos genéricos como "Goleiro Titular", "Centroavante" ou siglas de time como prefixo.
+       - Use EXCLUSIVAMENTE nomes reais de jogadores do elenco atual de {home_name} e {away_name}, priorizando os atletas listados na base acima quando disponíveis.
+       - PROIBIDO usar jogadores transferidos/antigos de temporadas passadas ou rótulos genéricos.
        - Liste 14 jogadores reais de {home_name} (11 Titulares + 3 Reservas) e 14 jogadores reais de {away_name} (11 Titulares + 3 Reservas).
     2. MÉTRICAS DOS ÚLTIMOS 5 JOGOS GERAIS DO JOGADOR (todas as competições):
-       - Cada array (`fin`, `sot`, `tac`, `fc`, `fs`) deve conter 5 números inteiros representando os últimos 5 jogos gerais disputados pelo jogador.
+       - Cada array (`fin`, `sot`, `tac`, `fc`, `fs`) deve conter exatamente 5 números inteiros não-negativos.
     3. ARBITRAGEM E ESTÁDIO:
-       - Informe o árbitro escalado em `referee_name` e as médias da temporada em `referee_yellow`, `referee_red` e `referee_pen`.
+       - Se o árbitro não estiver confirmado, use `referee_name = "A CONFIRMAR"` e informe `"Não confirmado"` nas médias disciplinares em vez de inventar números.
        - `stadium` e `city`: Nome oficial do estádio e cidade/país em português.
        - `home_bg`, `home_color`, `away_bg`, `away_color`: Cores hex oficiais dos uniformes com alto contraste para texto.
     """
@@ -442,8 +504,8 @@ def main():
         matchday = m.get("matchday")
         league_title = f"{league_key.upper()} • RODADA {matchday}" if matchday else f"{league_key.upper()} • FASE DE LIGA"
 
-        home_stats, home_form, home_stats_src = extrair_18_metricas_gerais(df_unificado, home_name)
-        away_stats, away_form, away_stats_src = extrair_18_metricas_gerais(df_unificado, away_name)
+        home_stats, home_form, home_stats_src, home_hist_n = extrair_18_metricas_gerais(df_unificado, home_name)
+        away_stats, away_form, away_stats_src, away_hist_n = extrair_18_metricas_gerais(df_unificado, away_name)
 
         elenco_home_api = buscar_elenco_api(home_id, fd_token) if client else []
         elenco_away_api = buscar_elenco_api(away_id, fd_token) if client else []
@@ -468,26 +530,28 @@ def main():
         if comp_ia:
             stadium = comp_ia.stadium.upper()
             city = comp_ia.city
+            ref_nome = (arbitro_api or comp_ia.referee_name or "A CONFIRMAR").strip().upper()
             ref_obj = {
-                "name": comp_ia.referee_name.upper(),
-                "matches": comp_ia.referee_matches,
-                "yellow": comp_ia.referee_yellow,
-                "red": comp_ia.referee_red,
-                "pen": comp_ia.referee_pen,
+                "name": ref_nome,
+                "matches": comp_ia.referee_matches if ref_nome != "A CONFIRMAR" else "Não confirmado",
+                "yellow": comp_ia.referee_yellow if ref_nome != "A CONFIRMAR" else "Média: N/D",
+                "red": comp_ia.referee_red if ref_nome != "A CONFIRMAR" else "Média: N/D",
+                "pen": comp_ia.referee_pen if ref_nome != "A CONFIRMAR" else "Média: N/D",
             }
             home_bg, home_color = comp_ia.home_bg, comp_ia.home_color
             away_bg, away_color = comp_ia.away_bg, comp_ia.away_color
-            home_players = [p.model_dump() for p in comp_ia.home_players]
-            away_players = [p.model_dump() for p in comp_ia.away_players]
+            home_players = sanitizar_jogadores(comp_ia.home_players)
+            away_players = sanitizar_jogadores(comp_ia.away_players)
         else:
             stadium = (m.get("venue") or f"ESTÁDIO {home_name}").upper()
             city = "Europa"
+            ref_nome = (arbitro_api or "A CONFIRMAR").strip().upper()
             ref_obj = {
-                "name": (arbitro_api or "ÁRBITRO A DEFINIR").upper(),
-                "matches": "Temporada 26/27",
-                "yellow": "Média: 4.27",
-                "red": "Média: 0.17",
-                "pen": "Média: 0.25",
+                "name": ref_nome,
+                "matches": "Oficial API" if arbitro_api else "Não confirmado",
+                "yellow": "Média: N/D",
+                "red": "Média: N/D",
+                "pen": "Média: N/D",
             }
             home_bg, home_color = "#059669", "#ffffff"
             away_bg, away_color = "#1d4ed8", "#ffffff"
@@ -501,9 +565,12 @@ def main():
         else:
             stats_source_label = "Estimativa Base"
 
+        tem_squad_api = bool(elenco_home_api and elenco_away_api)
         if comp_ia:
-            if elenco_home_api or elenco_away_api:
+            if tem_squad_api:
                 scouting_source_label = "Elenco API + Métricas IA (Gemini 2.5 Flash)"
+            elif elenco_home_api or elenco_away_api:
+                scouting_source_label = "Elenco API Parcial + IA (Gemini 2.5 Flash)"
             else:
                 scouting_source_label = "Estimativa IA (Gemini 2.5 Flash)"
         else:
@@ -516,7 +583,10 @@ def main():
                 "matchDate": match_date_str,
                 "statsSource": stats_source_label,
                 "scoutingSource": scouting_source_label,
+                "scoutingHasApiSquad": tem_squad_api,
                 "refereeSource": "API Oficial" if arbitro_api else "Estimativa IA",
+                "homeHistCount": home_hist_n,
+                "awayHistCount": away_hist_n,
                 "tabLabel": f"{home_name} x {away_name}",
                 "subLabel": sub_label,
                 "league": league_title,
