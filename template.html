@@ -940,11 +940,16 @@
           const mTac = avg(p.tac);
           const mFc = avg(p.fc);
           const mFs = avg(p.fs);
+          const bsdHtml =
+            p.bsd_rating !== null && p.bsd_rating !== undefined
+              ? `<span class="role-sub">${p.role} • BSD ${Number(p.bsd_rating).toFixed(1)}</span>`
+              : `<span class="role-sub">${p.role}</span>`;
+
           return `
             <tr>
               <td>
                 <strong>${p.name}</strong><span class="pos-tag">${p.pos}</span>
-                <span class="role-sub">${p.role}</span>
+                ${bsdHtml}
               </td>
               <td class="${mFin >= 2.0 ? "stat-hi" : ""}">${fmt1(mFin)}</td>
               <td class="${mSot >= 1.0 ? "stat-hi" : ""}">${fmt1(mSot)}</td>
