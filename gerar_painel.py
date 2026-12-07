@@ -12,22 +12,28 @@ from google import genai
 from pydantic import BaseModel
 
 # ==============================================================================
-# CONFIGURAÇÕES GERAIS — PH SCORE (BIG 5 + UEFA — JANELA DE 3 DIAS)
+# CONFIGURAÇÕES GERAIS — PH SCORE (BIG 5 + UEFA + SUPERLIGA DINAMARQUESA & ESCOCESA)
 # ==============================================================================
 
 GEMINI_MODEL = "gemini-2.5-flash"
 PAUSA_API_SEGUNDOS = 6.5
 BZZOIRO_BASE_URL = "https://sports.bzzoiro.com/api/v2"
+SPORTMONKS_BASE_URL = "https://api.sportmonks.com/v3/football"
 
 COMPETICOES_API = [
-    {"code": "PL", "leagueKey": "Premier League", "csv": "https://www.football-data.co.uk/mmz4281/2627/E0.csv"},
-    {"code": "PD", "leagueKey": "La Liga", "csv": "https://www.football-data.co.uk/mmz4281/2627/SP1.csv"},
-    {"code": "SA", "leagueKey": "Serie A", "csv": "https://www.football-data.co.uk/mmz4281/2627/I1.csv"},
-    {"code": "BL1", "leagueKey": "Bundesliga", "csv": "https://www.football-data.co.uk/mmz4281/2627/D1.csv"},
-    {"code": "FL1", "leagueKey": "Ligue 1", "csv": "https://www.football-data.co.uk/mmz4281/2627/F1.csv"},
-    {"code": "CL", "leagueKey": "UEFA Champions League", "csv": None},
-    {"code": "EL", "leagueKey": "UEFA Europa League", "csv": None},
-    {"code": "ECL", "leagueKey": "UEFA Conference League", "csv": None},
+    {"code": "PL", "leagueKey": "Premier League", "csv": "https://www.football-data.co.uk/mmz4281/2627/E0.csv", "provider": "football_data"},
+    {"code": "PD", "leagueKey": "La Liga", "csv": "https://www.football-data.co.uk/mmz4281/2627/SP1.csv", "provider": "football_data"},
+    {"code": "SA", "leagueKey": "Serie A", "csv": "https://www.football-data.co.uk/mmz4281/2627/I1.csv", "provider": "football_data"},
+    {"code": "BL1", "leagueKey": "Bundesliga", "csv": "https://www.football-data.co.uk/mmz4281/2627/D1.csv", "provider": "football_data"},
+    {"code": "FL1", "leagueKey": "Ligue 1", "csv": "https://www.football-data.co.uk/mmz4281/2627/F1.csv", "provider": "football_data"},
+    {"code": "CL", "leagueKey": "UEFA Champions League", "csv": None, "provider": "football_data"},
+    {"code": "EL", "leagueKey": "UEFA Europa League", "csv": None, "provider": "football_data"},
+    {"code": "ECL", "leagueKey": "UEFA Conference League", "csv": None, "provider": "football_data"},
+]
+
+LIGAS_SPORTMONKS_FREE = [
+    {"league_id": 271, "leagueKey": "Danish Superliga", "abbr": "DSL"},
+    {"league_id": 501, "leagueKey": "Scottish Premiership", "abbr": "SPL"},
 ]
 
 DIAS_SEMANA_PT = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
@@ -82,7 +88,6 @@ def normalizar(txt: str) -> str:
 
 
 def normalizar_coluna_data(df: pd.DataFrame, col: str = "_dt") -> pd.DataFrame:
-    """Padroniza a coluna de data como tz-naive (UTC sem fuso) para evitar TypeError na ordenação."""
     if df is None or df.empty or col not in df.columns:
         return df
     dt_series = pd.to_datetime(df[col], errors="coerce", utc=True)
@@ -91,7 +96,6 @@ def normalizar_coluna_data(df: pd.DataFrame, col: str = "_dt") -> pd.DataFrame:
 
 
 def valor_seguro_int(registro, chave: str, padrao: int) -> int:
-    """Converte com segurança valores do pandas para int, evitando ValueError com float NaN."""
     val = registro.get(chave, padrao)
     if val is None or pd.isna(val):
         return padrao
@@ -102,7 +106,6 @@ def valor_seguro_int(registro, chave: str, padrao: int) -> int:
 
 
 def normalizar_metricas_jogador(valores: Optional[List[int]]) -> List[int]:
-    """Garante exatamente 5 inteiros não-negativos para cada métrica individual."""
     limpos = []
     for v in (valores or []):
         try:
@@ -120,7 +123,6 @@ def sanitizar_jogadores(
     jogadores: List[JogadorScouting],
     bsd_map: Optional[Dict[str, dict]] = None,
 ) -> List[dict]:
-    """Remove duplicados/vazios, padroniza arrays de 5 jogos e anexa BSD Rating quando disponível."""
     vistos = set()
     resultado = []
     mapa_bsd = bsd_map or {}
@@ -184,7 +186,6 @@ def carregar_base_unificada_csvs() -> pd.DataFrame:
 
 
 def buscar_resultados_recentes_api(token: str) -> pd.DataFrame:
-    """Busca resultados recentes (FINISHED) das competições na API respeitando rate limit."""
     headers = {"X-Auth-Token": token}
     agora_utc = datetime.now(timezone.utc)
     date_from = (agora_utc - timedelta(days=30)).strftime("%Y-%m-%d")
@@ -240,7 +241,6 @@ def buscar_resultados_recentes_api(token: str) -> pd.DataFrame:
 
 
 def buscar_elenco_api(team_id: Optional[int], token: str) -> List[str]:
-    """Busca o elenco atual (squad) do clube via football-data.org com cache por team_id."""
     if not team_id:
         return []
     if team_id in CACHE_ELENCOS:
@@ -273,8 +273,92 @@ def buscar_elenco_api(team_id: Optional[int], token: str) -> List[str]:
         return []
 
 
+def buscar_jogos_sportmonks_free(token: Optional[str], date_from: str, date_to: str) -> List[dict]:
+    """Busca jogos da janela nas 2 ligas gratuitas da Sportmonks v3 (Danish Superliga & Scottish Premiership)."""
+    if not token:
+        return []
+
+    jogos_sm = []
+    try:
+        resp = requests.get(
+            f"{SPORTMONKS_BASE_URL}/fixtures/between/{date_from}/{date_to}",
+            params={
+                "api_token": token,
+                "include": "participants;league;venue;referees.referee",
+            },
+            timeout=25,
+        )
+        if resp.status_code != 200:
+            print(f"   [Aviso] Sportmonks /fixtures/between retornou {resp.status_code}.")
+            return []
+
+        league_map = {item["league_id"]: item for item in LIGAS_SPORTMONKS_FREE}
+        for fx in resp.json().get("data", []):
+            lid = fx.get("league_id")
+            if lid not in league_map:
+                continue
+
+            l_cfg = league_map[lid]
+            participants = fx.get("participants") or []
+            home_p = next(
+                (p for p in participants if (p.get("meta") or {}).get("location") == "home"),
+                participants[0] if len(participants) > 0 else {},
+            )
+            away_p = next(
+                (p for p in participants if (p.get("meta") or {}).get("location") == "away"),
+                participants[1] if len(participants) > 1 else {},
+            )
+
+            home_name = (home_p.get("name") or "").strip()
+            away_name = (away_p.get("name") or "").strip()
+            starting_at = fx.get("starting_at")
+            if not home_name or not away_name or not starting_at:
+                continue
+
+            dt_parse = pd.to_datetime(starting_at, errors="coerce", utc=True)
+            if pd.isna(dt_parse):
+                continue
+
+            refs_sm = fx.get("referees") or []
+            ref_name = None
+            if refs_sm and isinstance(refs_sm[0], dict):
+                ref_obj_sm = refs_sm[0].get("referee") or refs_sm[0]
+                ref_name = ref_obj_sm.get("common_name") or ref_obj_sm.get("name")
+
+            venue_sm = (fx.get("venue") or {}).get("name")
+            round_info = fx.get("round") or {}
+            matchday_val = round_info.get("name") if isinstance(round_info, dict) else None
+
+            jogos_sm.append({
+                "id": f"sm-{fx.get('id')}",
+                "utcDate": dt_parse.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "_leagueKey": l_cfg["leagueKey"],
+                "_provider": "sportmonks_free",
+                "matchday": matchday_val,
+                "venue": venue_sm,
+                "referees": [{"name": ref_name}] if ref_name else [],
+                "homeTeam": {
+                    "id": None,
+                    "name": home_name,
+                    "shortName": home_name,
+                    "tla": (home_p.get("short_code") or home_name[:3]).upper(),
+                },
+                "awayTeam": {
+                    "id": None,
+                    "name": away_name,
+                    "shortName": away_name,
+                    "tla": (away_p.get("short_code") or away_name[:3]).upper(),
+                },
+            })
+
+        print(f"[OK] Sportmonks v3 (Free): {len(jogos_sm)} jogo(s) encontrados (Superliga Dinamarquesa & Premiership Escocesa).")
+    except Exception as e:
+        print(f"   [Aviso] Falha ao consultar Sportmonks v3: {e}")
+
+    return jogos_sm
+
+
 def buscar_eventos_bzzoiro_janela(bzzoiro_token: Optional[str], date_from: str, date_to: str) -> List[dict]:
-    """Busca eventos na Bzzoiro API v2 (/events/) na janela de datas com cache."""
     if not bzzoiro_token:
         return []
     chave = f"{date_from}_{date_to}"
@@ -306,7 +390,6 @@ def buscar_eventos_bzzoiro_janela(bzzoiro_token: Optional[str], date_from: str, 
 
 
 def localizar_evento_bzzoiro(eventos: List[dict], home_name: str, away_name: str) -> Optional[dict]:
-    """Localiza o evento correspondente na Bzzoiro pelo nome do mandante e visitante."""
     h_alvo = normalizar(home_name)
     a_alvo = normalizar(away_name)
     for ev in eventos or []:
@@ -326,7 +409,6 @@ def localizar_evento_bzzoiro(eventos: List[dict], home_name: str, away_name: str
 
 
 def buscar_player_stats_bzzoiro(event_id: Optional[str], bzzoiro_token: Optional[str]) -> Dict[str, dict]:
-    """Busca bsd_rating e breakdown por jogador na Bzzoiro API v2 para o evento."""
     if not event_id or not bzzoiro_token:
         return {}
     chave = str(event_id)
@@ -368,10 +450,9 @@ def buscar_player_stats_bzzoiro(event_id: Optional[str], bzzoiro_token: Optional
 
 def formatar_titulo_liga(
     league_key: str,
-    matchday: Optional[int],
+    matchday,
     evento_bzzoiro: Optional[dict] = None,
 ) -> str:
-    """Usa round_label / stage quando disponíveis na Bzzoiro para evitar ambiguidade em copas."""
     if evento_bzzoiro:
         round_label = (evento_bzzoiro.get("round_label") or "").strip()
         stage = (evento_bzzoiro.get("stage") or "").strip()
@@ -381,7 +462,7 @@ def formatar_titulo_liga(
             return f"{league_key.upper()} • {stage.replace('-', ' ').upper()} • RODADA {matchday}"
     if matchday:
         return f"{league_key.upper()} • RODADA {matchday}"
-    return f"{league_key.upper()} • FASE DE LIGA"
+    return f"{league_key.upper()} • TEMPORADA ATUAL"
 
 
 def _time_combina(alvo: str, candidato: str, exato_apenas: bool = False) -> bool:
@@ -476,7 +557,9 @@ def extrair_18_metricas_gerais(
     return metricas, forma, "API + CSV (Histórico)", 5
 
 
-def buscar_jogos_api(token: str) -> List[dict]:
+def buscar_jogos_api(token: Optional[str]) -> List[dict]:
+    if not token:
+        return []
     headers = {"X-Auth-Token": token}
     agora_utc = datetime.now(timezone.utc)
     date_from = agora_utc.strftime("%Y-%m-%d")
@@ -505,6 +588,8 @@ def buscar_jogos_api(token: str) -> List[dict]:
             print(f"[OK] {comp['leagueKey']}: {len(matches)} jogo(s) encontrados na janela de 3 dias.")
             for m in matches:
                 m["_leagueKey"] = comp["leagueKey"]
+                m["_provider"] = "football_data"
+                m["id"] = f"fd-{m.get('id')}"
                 jogos_coletados.append(m)
 
             time.sleep(PAUSA_API_SEGUNDOS)
@@ -512,7 +597,6 @@ def buscar_jogos_api(token: str) -> List[dict]:
             print(f"[Erro] Falha ao consultar {comp['leagueKey']}: {e}")
             time.sleep(PAUSA_API_SEGUNDOS)
 
-    jogos_coletados.sort(key=lambda x: x.get("utcDate", ""))
     return jogos_coletados
 
 
@@ -538,7 +622,7 @@ def enriquecer_confronto_gemini(
     )
 
     prompt = f"""
-    Você é um analista de dados e scouting de futebol europeu.
+    Você é um analista de dados e scouting de futebol.
     Data de referência do confronto: {round_date}.
 
     Preencha os dados para:
@@ -586,18 +670,18 @@ def enriquecer_confronto_gemini(
 
 def main():
     fd_token = os.environ.get("FOOTBALL_DATA_KEY")
+    sm_token = os.environ.get("SPORTMONKS_API_KEY")
     gemini_key = os.environ.get("GEMINI_API_KEY")
     bzzoiro_token = os.environ.get("BZZOIRO_API_KEY")
 
-    if not fd_token:
-        raise EnvironmentError("Configure FOOTBALL_DATA_KEY nos Secrets do GitHub.")
+    if not fd_token and not sm_token:
+        raise EnvironmentError("Configure FOOTBALL_DATA_KEY e/ou SPORTMONKS_API_KEY nos Secrets do GitHub.")
 
     client = genai.Client(http_options={"api_version": "v1beta"}) if gemini_key else None
 
     print("1. Carregando base histórica unificada das Big 5...")
     df_csv = carregar_base_unificada_csvs()
-    print("   -> Buscando resultados recentes (todas as competições) na API...")
-    df_api_res = buscar_resultados_recentes_api(fd_token)
+    df_api_res = buscar_resultados_recentes_api(fd_token) if fd_token else pd.DataFrame()
 
     frames_hist = [d for d in (df_csv, df_api_res) if d is not None and not d.empty]
     if frames_hist:
@@ -612,11 +696,15 @@ def main():
     date_to = (agora_utc + timedelta(days=2)).strftime("%Y-%m-%d")
 
     print("\n2. Buscando jogos da janela de 3 dias nas competições...")
-    jogos_api = buscar_jogos_api(fd_token)
+    jogos_fd = buscar_jogos_api(fd_token)
+    jogos_sm = buscar_jogos_sportmonks_free(sm_token, date_from, date_to)
+    jogos_api = jogos_fd + jogos_sm
+
     if not jogos_api:
-        print("Nenhum jogo encontrado na API para o período. Mantendo index.html atual.")
+        print("Nenhum jogo encontrado nas APIs para o período. Mantendo index.html atual.")
         return
 
+    jogos_api.sort(key=lambda x: x.get("utcDate", ""))
     eventos_bzzoiro = buscar_eventos_bzzoiro_janela(bzzoiro_token, date_from, date_to) if bzzoiro_token else []
 
     print(f"\nTotal de confrontos encontrados: {len(jogos_api)}\n")
@@ -630,6 +718,7 @@ def main():
         home_name = home_info.get("shortName") or home_info.get("name", "Mandante")
         away_name = away_info.get("shortName") or away_info.get("name", "Visitante")
         league_key = m["_leagueKey"]
+        provedor = m.get("_provider", "football_data")
 
         ev_bzz = localizar_evento_bzzoiro(eventos_bzzoiro, home_name, away_name)
         bzz_event_id = ev_bzz.get("id") if ev_bzz else None
@@ -649,8 +738,8 @@ def main():
         home_stats, home_form, home_stats_src, home_hist_n = extrair_18_metricas_gerais(df_unificado, home_name)
         away_stats, away_form, away_stats_src, away_hist_n = extrair_18_metricas_gerais(df_unificado, away_name)
 
-        elenco_home_api = buscar_elenco_api(home_id, fd_token) if client else []
-        elenco_away_api = buscar_elenco_api(away_id, fd_token) if client else []
+        elenco_home_api = buscar_elenco_api(home_id, fd_token) if (client and fd_token and home_id) else []
+        elenco_away_api = buscar_elenco_api(away_id, fd_token) if (client and fd_token and away_id) else []
 
         refs = m.get("referees", [])
         arbitro_api = refs[0].get("name") if refs else None
@@ -686,11 +775,11 @@ def main():
             away_players = sanitizar_jogadores(comp_ia.away_players, bsd_map)
         else:
             stadium = (m.get("venue") or f"ESTÁDIO {home_name}").upper()
-            city = "Europa"
+            city = "Escócia" if "Scottish" in league_key else ("Dinamarca" if "Danish" in league_key else "Europa")
             ref_nome = (arbitro_api or "A CONFIRMAR").strip().upper()
             ref_obj = {
                 "name": ref_nome,
-                "matches": "Oficial API" if arbitro_api else "Não confirmado",
+                "matches": "Sportmonks v3" if (arbitro_api and provedor == "sportmonks_free") else ("Oficial API" if arbitro_api else "Não confirmado"),
                 "yellow": "Média: N/D",
                 "red": "Média: N/D",
                 "pen": "Média: N/D",
@@ -700,7 +789,9 @@ def main():
             home_players = []
             away_players = []
 
-        if "API + CSV" in home_stats_src and "API + CSV" in away_stats_src:
+        if provedor == "sportmonks_free":
+            stats_source_label = "Sportmonks Free (Estimativa Base)"
+        elif "API + CSV" in home_stats_src and "API + CSV" in away_stats_src:
             stats_source_label = "API + CSV (Histórico)"
         elif "API + CSV" in home_stats_src or "API + CSV" in away_stats_src:
             stats_source_label = "Parcial API/CSV + Estimativa"
@@ -710,7 +801,11 @@ def main():
         tem_squad_api = bool(elenco_home_api and elenco_away_api)
         tem_bsd = bool(bsd_map)
         if comp_ia:
-            if tem_squad_api and tem_bsd:
+            if provedor == "sportmonks_free" and tem_bsd:
+                scouting_source_label = "Sportmonks Free + BSD Rating + IA"
+            elif provedor == "sportmonks_free":
+                scouting_source_label = "Sportmonks Free + IA (Gemini 2.5 Flash)"
+            elif tem_squad_api and tem_bsd:
                 scouting_source_label = "Elenco API + BSD Rating + IA"
             elif tem_squad_api:
                 scouting_source_label = "Elenco API + Métricas IA (Gemini 2.5 Flash)"
@@ -719,11 +814,11 @@ def main():
             else:
                 scouting_source_label = "Estimativa IA (Gemini 2.5 Flash)"
         else:
-            scouting_source_label = "Sem Dados IA"
+            scouting_source_label = "Sportmonks v3" if provedor == "sportmonks_free" else "Sem Dados IA"
 
         matches_data_final.append(
             {
-                "id": f"match-{m.get('id')}",
+                "id": m.get("id"),
                 "leagueKey": league_key,
                 "matchDate": match_date_str,
                 "statsSource": stats_source_label,
@@ -762,7 +857,7 @@ def main():
 
     agora_brt = datetime.now(timezone.utc) - timedelta(hours=3)
     fim_brt = agora_brt + timedelta(days=2)
-    periodo_str = f"PH Score • Big 5 + UEFA ({agora_brt.strftime('%d/%m')} a {fim_brt.strftime('%d/%m')})"
+    periodo_str = f"PH Score • Big 5 + UEFA + DSL/SPL ({agora_brt.strftime('%d/%m')} a {fim_brt.strftime('%d/%m')})"
 
     with open("template.html", "r", encoding="utf-8") as f:
         html_tpl = f.read()
