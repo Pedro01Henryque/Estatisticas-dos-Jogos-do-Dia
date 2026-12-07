@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 GEMINI_MODEL = "gemini-2.5-flash"
 PAUSA_API_SEGUNDOS = 6.5
+BZZOIRO_BASE_URL = "https://sports.bzzoiro.com/api/v2"
 
 COMPETICOES_API = [
     {"code": "PL", "leagueKey": "Premier League", "csv": "https://www.football-data.co.uk/mmz4281/2627/E0.csv"},
@@ -33,6 +34,8 @@ DIAS_SEMANA_PT = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
 DIAS_SEMANA_FULL = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo"]
 
 CACHE_ELENCOS: Dict[int, List[str]] = {}
+CACHE_BZZOIRO_EVENTS: Dict[str, List[dict]] = {}
+CACHE_BZZOIRO_PLAYER_STATS: Dict[str, Dict[str, dict]] = {}
 
 
 class JogadorScouting(BaseModel):
@@ -113,16 +116,33 @@ def normalizar_metricas_jogador(valores: Optional[List[int]]) -> List[int]:
     return limpos[:5]
 
 
-def sanitizar_jogadores(jogadores: List[JogadorScouting]) -> List[dict]:
-    """Remove duplicados/vazios e padroniza arrays de 5 jogos para cada atleta."""
+def sanitizar_jogadores(
+    jogadores: List[JogadorScouting],
+    bsd_map: Optional[Dict[str, dict]] = None,
+) -> List[dict]:
+    """Remove duplicados/vazios, padroniza arrays de 5 jogos e anexa BSD Rating quando disponível."""
     vistos = set()
     resultado = []
+    mapa_bsd = bsd_map or {}
+
     for p in jogadores or []:
         nome = (p.name or "").strip()
         chave = normalizar(nome)
         if not chave or chave in vistos:
             continue
         vistos.add(chave)
+
+        extra_bsd = mapa_bsd.get(chave)
+        if not extra_bsd:
+            for k_bsd, v_bsd in mapa_bsd.items():
+                if len(chave) >= 5 and (chave in k_bsd or k_bsd in chave):
+                    extra_bsd = v_bsd
+                    break
+
+        bsd_val = extra_bsd.get("bsd_rating") if extra_bsd else None
+        if bsd_val is None and extra_bsd:
+            bsd_val = extra_bsd.get("rating")
+
         resultado.append({
             "name": nome,
             "pos": (p.pos or "MEI").strip().upper(),
@@ -132,6 +152,7 @@ def sanitizar_jogadores(jogadores: List[JogadorScouting]) -> List[dict]:
             "tac": normalizar_metricas_jogador(p.tac),
             "fc": normalizar_metricas_jogador(p.fc),
             "fs": normalizar_metricas_jogador(p.fs),
+            "bsd_rating": bsd_val,
         })
     return resultado
 
@@ -252,6 +273,117 @@ def buscar_elenco_api(team_id: Optional[int], token: str) -> List[str]:
         return []
 
 
+def buscar_eventos_bzzoiro_janela(bzzoiro_token: Optional[str], date_from: str, date_to: str) -> List[dict]:
+    """Busca eventos na Bzzoiro API v2 (/events/) na janela de datas com cache."""
+    if not bzzoiro_token:
+        return []
+    chave = f"{date_from}_{date_to}"
+    if chave in CACHE_BZZOIRO_EVENTS:
+        return CACHE_BZZOIRO_EVENTS[chave]
+
+    headers = {"Authorization": f"Token {bzzoiro_token}"}
+    try:
+        resp = requests.get(
+            f"{BZZOIRO_BASE_URL}/events/",
+            headers=headers,
+            params={"date_from": date_from, "date_to": date_to, "limit": 200},
+            timeout=20,
+        )
+        if resp.status_code != 200:
+            print(f"   [Aviso] Bzzoiro /events/ retornou status {resp.status_code}.")
+            CACHE_BZZOIRO_EVENTS[chave] = []
+            return []
+
+        payload = resp.json()
+        eventos = payload.get("results") if isinstance(payload, dict) and "results" in payload else payload
+        lista = eventos if isinstance(eventos, list) else []
+        CACHE_BZZOIRO_EVENTS[chave] = lista
+        return lista
+    except Exception as e:
+        print(f"   [Aviso] Falha ao consultar Bzzoiro /events/: {e}")
+        CACHE_BZZOIRO_EVENTS[chave] = []
+        return []
+
+
+def localizar_evento_bzzoiro(eventos: List[dict], home_name: str, away_name: str) -> Optional[dict]:
+    """Localiza o evento correspondente na Bzzoiro pelo nome do mandante e visitante."""
+    h_alvo = normalizar(home_name)
+    a_alvo = normalizar(away_name)
+    for ev in eventos or []:
+        h_cand = normalizar(
+            ev.get("home_team_name")
+            or ((ev.get("home_team") or {}).get("name") if isinstance(ev.get("home_team"), dict) else ev.get("home_team"))
+            or ""
+        )
+        a_cand = normalizar(
+            ev.get("away_team_name")
+            or ((ev.get("away_team") or {}).get("name") if isinstance(ev.get("away_team"), dict) else ev.get("away_team"))
+            or ""
+        )
+        if _time_combina(h_alvo, h_cand) and _time_combina(a_alvo, a_cand):
+            return ev
+    return None
+
+
+def buscar_player_stats_bzzoiro(event_id: Optional[str], bzzoiro_token: Optional[str]) -> Dict[str, dict]:
+    """Busca bsd_rating e breakdown por jogador na Bzzoiro API v2 para o evento."""
+    if not event_id or not bzzoiro_token:
+        return {}
+    chave = str(event_id)
+    if chave in CACHE_BZZOIRO_PLAYER_STATS:
+        return CACHE_BZZOIRO_PLAYER_STATS[chave]
+
+    headers = {"Authorization": f"Token {bzzoiro_token}"}
+    try:
+        resp = requests.get(
+            f"{BZZOIRO_BASE_URL}/events/{chave}/player-stats/",
+            headers=headers,
+            timeout=20,
+        )
+        if resp.status_code != 200:
+            CACHE_BZZOIRO_PLAYER_STATS[chave] = {}
+            return {}
+
+        payload = resp.json()
+        linhas = payload.get("results") if isinstance(payload, dict) and "results" in payload else payload
+        mapa: Dict[str, dict] = {}
+        if isinstance(linhas, list):
+            for item in linhas:
+                nome = (item.get("player_name") or item.get("name") or "").strip()
+                if not nome:
+                    continue
+                mapa[normalizar(nome)] = {
+                    "bsd_rating": item.get("bsd_rating"),
+                    "rating": item.get("rating"),
+                    "minutes_played": item.get("minutes_played"),
+                    "breakdown": item.get("bsd_rating_breakdown") or {},
+                }
+        CACHE_BZZOIRO_PLAYER_STATS[chave] = mapa
+        return mapa
+    except Exception as e:
+        print(f"   [Aviso] Falha ao buscar player-stats Bzzoiro ({chave}): {e}")
+        CACHE_BZZOIRO_PLAYER_STATS[chave] = {}
+        return {}
+
+
+def formatar_titulo_liga(
+    league_key: str,
+    matchday: Optional[int],
+    evento_bzzoiro: Optional[dict] = None,
+) -> str:
+    """Usa round_label / stage quando disponíveis na Bzzoiro para evitar ambiguidade em copas."""
+    if evento_bzzoiro:
+        round_label = (evento_bzzoiro.get("round_label") or "").strip()
+        stage = (evento_bzzoiro.get("stage") or "").strip()
+        if round_label:
+            return f"{league_key.upper()} • {round_label.upper()}"
+        if stage and matchday:
+            return f"{league_key.upper()} • {stage.replace('-', ' ').upper()} • RODADA {matchday}"
+    if matchday:
+        return f"{league_key.upper()} • RODADA {matchday}"
+    return f"{league_key.upper()} • FASE DE LIGA"
+
+
 def _time_combina(alvo: str, candidato: str, exato_apenas: bool = False) -> bool:
     cand = normalizar(candidato)
     if not alvo or not cand:
@@ -260,7 +392,6 @@ def _time_combina(alvo: str, candidato: str, exato_apenas: bool = False) -> bool
         return True
     if exato_apenas:
         return False
-    # Evita colisões curtas como "inter" casando com "internacional"
     if len(alvo) >= 5 and len(cand) >= 5:
         return (alvo in cand) or (cand in alvo)
     return False
@@ -456,6 +587,7 @@ def enriquecer_confronto_gemini(
 def main():
     fd_token = os.environ.get("FOOTBALL_DATA_KEY")
     gemini_key = os.environ.get("GEMINI_API_KEY")
+    bzzoiro_token = os.environ.get("BZZOIRO_API_KEY")
 
     if not fd_token:
         raise EnvironmentError("Configure FOOTBALL_DATA_KEY nos Secrets do GitHub.")
@@ -475,11 +607,17 @@ def main():
         df_unificado = pd.DataFrame()
     print(f"   -> {len(df_unificado)} partidas históricas consolidadas.")
 
-    print("\n2. Buscando jogos da janela de 3 dias nas 8 competições...")
+    agora_utc = datetime.now(timezone.utc)
+    date_from = agora_utc.strftime("%Y-%m-%d")
+    date_to = (agora_utc + timedelta(days=2)).strftime("%Y-%m-%d")
+
+    print("\n2. Buscando jogos da janela de 3 dias nas competições...")
     jogos_api = buscar_jogos_api(fd_token)
     if not jogos_api:
         print("Nenhum jogo encontrado na API para o período. Mantendo index.html atual.")
         return
+
+    eventos_bzzoiro = buscar_eventos_bzzoiro_janela(bzzoiro_token, date_from, date_to) if bzzoiro_token else []
 
     print(f"\nTotal de confrontos encontrados: {len(jogos_api)}\n")
     matches_data_final = []
@@ -493,6 +631,10 @@ def main():
         away_name = away_info.get("shortName") or away_info.get("name", "Visitante")
         league_key = m["_leagueKey"]
 
+        ev_bzz = localizar_evento_bzzoiro(eventos_bzzoiro, home_name, away_name)
+        bzz_event_id = ev_bzz.get("id") if ev_bzz else None
+        bsd_map = buscar_player_stats_bzzoiro(bzz_event_id, bzzoiro_token) if bzz_event_id else {}
+
         utc_dt = datetime.fromisoformat(m["utcDate"].replace("Z", "+00:00"))
         brt_dt = utc_dt - timedelta(hours=3)
         dia_curto = DIAS_SEMANA_PT[brt_dt.weekday()]
@@ -502,7 +644,7 @@ def main():
         sub_label = f"{dia_curto} {brt_dt.strftime('%d/%m')} • {brt_dt.strftime('%H:%M')}"
         round_date = f"{dia_longo}, {match_date_str} • {brt_dt.strftime('%H:%M')} (BRT)"
         matchday = m.get("matchday")
-        league_title = f"{league_key.upper()} • RODADA {matchday}" if matchday else f"{league_key.upper()} • FASE DE LIGA"
+        league_title = formatar_titulo_liga(league_key, matchday, ev_bzz)
 
         home_stats, home_form, home_stats_src, home_hist_n = extrair_18_metricas_gerais(df_unificado, home_name)
         away_stats, away_form, away_stats_src, away_hist_n = extrair_18_metricas_gerais(df_unificado, away_name)
@@ -540,8 +682,8 @@ def main():
             }
             home_bg, home_color = comp_ia.home_bg, comp_ia.home_color
             away_bg, away_color = comp_ia.away_bg, comp_ia.away_color
-            home_players = sanitizar_jogadores(comp_ia.home_players)
-            away_players = sanitizar_jogadores(comp_ia.away_players)
+            home_players = sanitizar_jogadores(comp_ia.home_players, bsd_map)
+            away_players = sanitizar_jogadores(comp_ia.away_players, bsd_map)
         else:
             stadium = (m.get("venue") or f"ESTÁDIO {home_name}").upper()
             city = "Europa"
@@ -566,8 +708,11 @@ def main():
             stats_source_label = "Estimativa Base"
 
         tem_squad_api = bool(elenco_home_api and elenco_away_api)
+        tem_bsd = bool(bsd_map)
         if comp_ia:
-            if tem_squad_api:
+            if tem_squad_api and tem_bsd:
+                scouting_source_label = "Elenco API + BSD Rating + IA"
+            elif tem_squad_api:
                 scouting_source_label = "Elenco API + Métricas IA (Gemini 2.5 Flash)"
             elif elenco_home_api or elenco_away_api:
                 scouting_source_label = "Elenco API Parcial + IA (Gemini 2.5 Flash)"
