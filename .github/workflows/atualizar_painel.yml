@@ -2,7 +2,7 @@ name: Atualizar Painel Arena dos Dados (Big 5 + UEFA)
 
 on:
   schedule:
-    # Roda todo dia às 07:30 da manhã BRT (10:30 UTC)
+    # Roda todo dia às 07:33 da manhã BRT (10:30 UTC)
     - cron: '30 10 * * *'
   workflow_dispatch:
 
@@ -33,6 +33,7 @@ jobs:
         env:
           FOOTBALL_DATA_KEY: ${{ secrets.FOOTBALL_DATA_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ZZOIRO_API_KEY: ${{ secrets.BZZOIRO_API_KEY }}
         run: |
           python gerar_painel.py
 
